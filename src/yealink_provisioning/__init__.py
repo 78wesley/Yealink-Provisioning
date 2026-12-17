@@ -6,6 +6,7 @@ Examples:
     yealink-provisioning configs/site_a.toml
     yealink-provisioning configs/site_a.toml -d 10.0.0.5,10.0.0.6   # only these phones
     yealink-provisioning configs/site_a.toml -n                     # prompt for a new password
+    yealink-provisioning configs/site_a.toml --reboot               # reboot instead of provisioning
 """
 import argparse
 import getpass
@@ -74,20 +75,20 @@ def load_config(path: str) -> dict:
     return config
 
 
-def provision(device: str, url: str, username: str, password: str,
-              new_password: str | None = None) -> tuple[bool, str]:
+def provision(device: str, url: str | None, username: str, password: str,
+              new_password: str | None = None, reboot: bool = False) -> tuple[bool, str]:
     """Try HTTPS first (newer firmware disables HTTP after a reset), then fall back to HTTP."""
     try:
-        ok, msg = _provision(f"https://{device}/api", url, username, password, new_password)
+        ok, msg = _provision(f"https://{device}/api", url, username, password, new_password, reboot)
         if msg == "cannot connect":
-            ok, msg = _provision(f"http://{device}/api", url, username, password, new_password)
+            ok, msg = _provision(f"http://{device}/api", url, username, password, new_password, reboot)
         return ok, msg
     except Exception as e:  # one odd device must not stop the whole run
         return False, f"unexpected error ({type(e).__name__}: {e})"
 
 
-def _provision(base: str, url: str, username: str, password: str,
-               new_password: str | None) -> tuple[bool, str]:
+def _provision(base: str, url: str | None, username: str, password: str,
+               new_password: str | None, reboot: bool) -> tuple[bool, str]:
     connected = False
     try:
         with requests.Session() as s:
@@ -117,6 +118,10 @@ def _provision(base: str, url: str, username: str, password: str,
                 changed = True
             elif force_change:
                 return False, "phone requires a new password (set new_password)"
+            prefix = "password changed, " if changed else ""
+
+            if reboot:
+                return True, prefix + _reboot(s, base)
 
             payload = json.dumps({"formData": {"AutoProvisionServerURL": url}})
             _result(s.post(f"{base}/inner/writeconfig?p=SettingAutop", data=payload,
@@ -124,7 +129,7 @@ def _provision(base: str, url: str, username: str, password: str,
             _result(s.post(f"{base}/autop/now?p=SettingAutop", data="", timeout=TIMEOUT),
                     "start provisioning")
 
-            return True, "password changed, provisioned" if changed else "provisioned"
+            return True, prefix + "provisioned"
 
     except PhoneError as e:
         return False, str(e)
@@ -138,6 +143,19 @@ def _provision(base: str, url: str, username: str, password: str,
         return False, f"request failed ({type(e).__name__})"
     except ValueError:
         return False, "unexpected response (not JSON)"
+
+
+def _reboot(s: requests.Session, base: str) -> str:
+    """Reboot the phone the way the web UI's Reboot button does: only when it is not in a call."""
+    talking = _result(s.get(f"{base}/common/info/status/talking?p=SettingUpgrade", timeout=TIMEOUT),
+                      "check call status")
+    if talking is True:
+        raise PhoneError("in a call, not rebooted")
+    try:
+        _result(s.post(f"{base}/system/reboot?p=SettingUpgrade", data="", timeout=TIMEOUT), "reboot")
+    except (requests.ConnectionError, requests.Timeout):
+        return "reboot sent (phone went away before replying)"
+    return "rebooting"
 
 
 def _login(s: requests.Session, base: str, username: str, password: str) -> str | None:
@@ -301,6 +319,9 @@ def main() -> int:
                         help="set this new password for the user first; "
                              "give -n without a value to be prompted (keeps it out of shell history)")
     parser.add_argument("-w", "--workers", type=int, help="parallel devices (default: 10)")
+    parser.add_argument("--reboot", action="store_true",
+                        help="reboot the phones instead of provisioning (phones in a call are skipped)")
+    parser.add_argument("-y", "--yes", action="store_true", help="don't ask for confirmation before --reboot")
     args = parser.parse_args()
 
     settings = dict(DEFAULTS)
@@ -313,9 +334,11 @@ def main() -> int:
     if settings["workers"] < 1:
         parser.error("--workers must be at least 1")
 
-    url = settings["url"] or input("Provisioning URL: ").strip()
-    if not url:
-        parser.error("no URL given")
+    url = settings["url"]
+    if not args.reboot:
+        url = url or input("Provisioning URL: ").strip()
+        if not url:
+            parser.error("no URL given")
 
     new_password = settings["new_password"]
     if new_password == "":
@@ -330,12 +353,19 @@ def main() -> int:
     if not devices:
         parser.error(f"no devices in '{args.config}' (add: devices = [\"192.168.1.20\"])")
 
-    print(f"Provisioning {len(devices)} device(s) with {url}\n")
+    if args.reboot:
+        if not args.yes and input(f"Reboot {len(devices)} phone(s)? [y/N] ").strip().lower() not in ("y", "yes"):
+            print("Cancelled")
+            return 1
+        print(f"Rebooting {len(devices)} device(s)\n")
+    else:
+        print(f"Provisioning {len(devices)} device(s) with {url}\n")
 
     failed = 0
     with ThreadPoolExecutor(max_workers=settings["workers"]) as pool:
         results = pool.map(
-            lambda d: provision(d, url, settings["username"], settings["password"], new_password),
+            lambda d: provision(d, url, settings["username"], settings["password"], new_password,
+                                args.reboot),
             devices)
         for device, (ok, msg) in zip(devices, results):
             print(f"{'OK  ' if ok else 'FAIL'} {device:<21} {msg}")

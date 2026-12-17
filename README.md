@@ -62,6 +62,8 @@ Options override the config file for one run:
 | `-p`, `--password` | `password` |
 | `-n`, `--new-password` | `new_password`. Give `-n` without a value to be prompted |
 | `-w`, `--workers` | `workers` |
+| `--reboot` | Reboot the phones instead of provisioning, see [Rebooting](#rebooting) |
+| `-y`, `--yes` | Skip the confirmation question of `--reboot` |
 
 ```bash
 # Only these two phones, with the site's other settings
@@ -89,6 +91,16 @@ To keep the new password out of the config file, leave `new_password` out and ru
 
 The new password must follow the phone's rules: at least 8 characters, 3 of lowercase / uppercase / digits / special characters, no character more than 3 times in a row, and not the same as the username. The script checks this before contacting any phone.
 
+## Rebooting
+
+```bash
+uv run yealink-provisioning configs/site_a.toml --reboot
+```
+
+Reboots every phone in the config instead of provisioning. The script asks for confirmation first; add `-y` to skip that, for example in a scheduled job. It logs in the same way as provisioning, so `new_password` also works here.
+
+It works like the web UI's Reboot button: a phone that is in a call is skipped (`in a call, not rebooted`). Use `-d` to reboot only some phones.
+
 ## Output
 
 ```
@@ -113,6 +125,8 @@ The script exits with code `0` if every device succeeded and `1` if any failed.
 | `password change failed (...)` | The phone rejected the new password. The reason is in brackets |
 | `set URL failed (...)` | Login worked, but the phone rejected the new URL. The phone's reason is in brackets |
 | `start provisioning failed (...)` | URL was set, but the phone refused to start provisioning |
+| `rebooting` | Reboot started |
+| `in a call, not rebooted` | Phone was in a call, so it was skipped |
 | `cannot connect` / `timeout` | Device unreachable, or nothing answered within 10 seconds |
 | `HTTP <code>` | Device returned an error status |
 | `unexpected response` | Device answered but not with the expected API, so it may be a different model or firmware |
