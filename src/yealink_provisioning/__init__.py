@@ -1,11 +1,11 @@
 """Set the auto-provisioning server URL on phones and trigger provisioning.
 
+All settings come from a TOML config file; command-line options override it.
+
 Examples:
-    yealink-provisioning http://prov.example.com/cfg
-    yealink-provisioning http://prov.example.com/cfg -d site_a.txt
-    yealink-provisioning http://prov.example.com/cfg -d 10.0.0.5,10.0.0.6
-    yealink-provisioning http://prov.example.com/cfg -u admin -p secret -w 20
-    yealink-provisioning http://prov.example.com/cfg -n          # prompt for a new admin password
+    yealink-provisioning configs/site_a.toml
+    yealink-provisioning configs/site_a.toml -d 10.0.0.5,10.0.0.6   # only these phones
+    yealink-provisioning configs/site_a.toml -n                     # prompt for a new password
 """
 import argparse
 import getpass
@@ -13,6 +13,7 @@ import json
 import re
 import secrets
 import sys
+import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -20,6 +21,16 @@ import requests
 import urllib3
 
 TIMEOUT = 10  # seconds per HTTP request
+
+# Settings a config file may contain, with their defaults. Command-line options override them.
+DEFAULTS = {
+    "url": None,
+    "devices": None,
+    "username": "admin",
+    "password": "admin",
+    "new_password": None,
+    "workers": 10,
+}
 
 # Phones use self-signed certificates, so HTTPS is used without verification.
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -35,29 +46,49 @@ class PhoneError(Exception):
     """The phone refused a request; the message is shown in the result line."""
 
 
-def load_devices(source: str) -> list[str]:
-    """Read devices from a file (one per line, # comments allowed) or a comma-separated string."""
-    path = Path(source)
-    lines = path.read_text().splitlines() if path.is_file() else source.split(",")
-    devices = []
-    for line in lines:
-        line = line.split("#", 1)[0].strip()
-        if line:
-            devices.append(line)
-    return devices
+def load_config(path: str) -> dict:
+    """Read and check the settings in a TOML config file."""
+    config_path = Path(path)
+    try:
+        with config_path.open("rb") as f:
+            config = tomllib.load(f)
+    except FileNotFoundError:
+        raise ValueError(f"config file '{path}' not found")
+    except tomllib.TOMLDecodeError as e:
+        raise ValueError(f"config file '{path}' is not valid TOML: {e}")
+
+    if unknown := set(config) - set(DEFAULTS):
+        raise ValueError(f"unknown setting(s) in '{path}': {', '.join(sorted(unknown))}")
+    for key in ("url", "username", "password", "new_password"):
+        if key in config and not isinstance(config[key], str):
+            raise ValueError(f"'{key}' in '{path}' must be a string")
+    workers = config.get("workers", 1)
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+        raise ValueError(f"'workers' in '{path}' must be a positive whole number")
+
+    devices = config.get("devices", [])
+    if not isinstance(devices, list) or not all(isinstance(d, str) for d in devices):
+        raise ValueError(f"'devices' in '{path}' must be a list of IPs, e.g. [\"192.168.1.20\"]")
+    if "devices" in config:
+        config["devices"] = [d.strip() for d in devices if d.strip()]
+    return config
 
 
 def provision(device: str, url: str, username: str, password: str,
               new_password: str | None = None) -> tuple[bool, str]:
     """Try HTTPS first (newer firmware disables HTTP after a reset), then fall back to HTTP."""
-    ok, msg = _provision(f"https://{device}/api", url, username, password, new_password)
-    if msg == "cannot connect":
-        ok, msg = _provision(f"http://{device}/api", url, username, password, new_password)
-    return ok, msg
+    try:
+        ok, msg = _provision(f"https://{device}/api", url, username, password, new_password)
+        if msg == "cannot connect":
+            ok, msg = _provision(f"http://{device}/api", url, username, password, new_password)
+        return ok, msg
+    except Exception as e:  # one odd device must not stop the whole run
+        return False, f"unexpected error ({type(e).__name__}: {e})"
 
 
 def _provision(base: str, url: str, username: str, password: str,
                new_password: str | None) -> tuple[bool, str]:
+    connected = False
     try:
         with requests.Session() as s:
             s.verify = False
@@ -71,6 +102,7 @@ def _provision(base: str, url: str, username: str, password: str,
                     current = new_password
                 else:
                     return False, error
+            connected = True
 
             common = _session_info(s, base)
             force_change = bool((common.get("defPasswordInfo") or {}).get("bForceChangePwd"))
@@ -84,7 +116,7 @@ def _provision(base: str, url: str, username: str, password: str,
                 _session_info(s, base)
                 changed = True
             elif force_change:
-                return False, "phone requires a new password (use --new-password)"
+                return False, "phone requires a new password (set new_password)"
 
             payload = json.dumps({"formData": {"AutoProvisionServerURL": url}})
             _result(s.post(f"{base}/inner/writeconfig?p=SettingAutop", data=payload,
@@ -99,9 +131,11 @@ def _provision(base: str, url: str, username: str, password: str,
     except requests.Timeout:
         return False, "timeout"
     except requests.ConnectionError:
-        return False, "cannot connect"
+        return False, "connection lost" if connected else "cannot connect"
     except requests.HTTPError as e:
         return False, f"HTTP {e.response.status_code}"
+    except requests.RequestException as e:
+        return False, f"request failed ({type(e).__name__})"
     except ValueError:
         return False, "unexpected response (not JSON)"
 
@@ -112,10 +146,12 @@ def _login(s: requests.Session, base: str, username: str, password: str) -> str 
     r = s.post(f"{base}/auth/login?p=Login", data={"username": username, "pwd": password},
                timeout=TIMEOUT)
     r.raise_for_status()
-    result = r.json()
+    result = _json_object(r)
     if result.get("ret") == "ok":
         return None
-    error = result.get("error") or {}
+    error = result.get("error")
+    if not isinstance(error, dict):
+        error = {"msg": str(error)} if error else {}
     if error.get("webStatus") == "lock":
         return f"locked for {error.get('lockTime', '?')} minutes"
     if error.get("msg") == "error_username_or_password_is_wrong":
@@ -165,8 +201,8 @@ def _change_password(s: requests.Session, base: str, username: str, old: str, ne
     if not (rsa_n and rsa_e):
         raise PhoneError("password change failed (phone sent no encryption key)")
 
-    users = _result(s.get(f"{base}/auth/user?p=SecurityUser", timeout=TIMEOUT), "read users") or []
-    user_id = next((u["id"] for u in users
+    users = _result(s.get(f"{base}/auth/user?p=SecurityUser", timeout=TIMEOUT), "read users")
+    user_id = next((u.get("id") for u in (users if isinstance(users, list) else [])
                     if isinstance(u, dict) and username in (u.get("id"), u.get("name"))), None)
     if user_id is None:
         raise PhoneError(f"password change failed (user '{username}' not found on phone)")
@@ -177,11 +213,12 @@ def _change_password(s: requests.Session, base: str, username: str, old: str, ne
         "oldPwd": _rsa_encrypt(old, rsa_n, rsa_e),
     }
     r = s.post(f"{base}/auth/user?p=SecurityUser", json=body, timeout=TIMEOUT)
-    r.raise_for_status()
-    result = r.json()
+    result = _json_object(r)
     if result.get("ret") == "ok":
         return
-    error = result.get("error") or {}
+    error = result.get("error")
+    if not isinstance(error, dict):
+        error = {"msg": str(error)} if error else {}
     msg, code = error.get("msg", ""), str(error.get("code", ""))
     if msg == "error_invalid_password":
         if "default" in code:
@@ -218,9 +255,8 @@ def _result(r: requests.Response, what: str):
     The phone can answer HTTP 200 with {"ret": "failed", ...} in the body, so the
     status code alone is not enough.
     """
-    r.raise_for_status()
     try:
-        result = r.json()
+        result = _json_object(r)
     except ValueError:
         raise PhoneError(f"{what} failed (not JSON: {r.text[:200]!r})")
     if result.get("ret") in ("ok", "true", True):
@@ -228,6 +264,15 @@ def _result(r: requests.Response, what: str):
     error = result.get("error")
     detail = error["msg"] if isinstance(error, dict) and error.get("msg") else json.dumps(result)[:200]
     raise PhoneError(f"{what} failed ({detail})")
+
+
+def _json_object(r: requests.Response) -> dict:
+    """Check the HTTP status and return the JSON body; ValueError if it is not a JSON object."""
+    r.raise_for_status()
+    result = r.json()
+    if not isinstance(result, dict):
+        raise ValueError("JSON response is not an object")
+    return result
 
 
 def password_problem(password: str, username: str) -> str | None:
@@ -246,40 +291,52 @@ def password_problem(password: str, username: str) -> str | None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Push auto-provisioning URL to phones.")
-    parser.add_argument("url", nargs="?", help="provisioning server URL (prompted if omitted)")
-    parser.add_argument("-d", "--devices", default="device_list.txt",
-                        help="file with one IP per line, or comma-separated IPs (default: device_list.txt)")
-    parser.add_argument("-u", "--username", default="admin")
-    parser.add_argument("-p", "--password", default="admin")
+    parser.add_argument("config", help="TOML config file, e.g. configs/site_a.toml")
+    parser.add_argument("--url", help="provisioning server URL (overrides the config)")
+    parser.add_argument("-d", "--devices", type=lambda v: [d.strip() for d in v.split(",") if d.strip()],
+                        help="comma-separated IPs; only these phones instead of the config's list")
+    parser.add_argument("-u", "--username", help="web UI username (default: admin)")
+    parser.add_argument("-p", "--password", help="web UI password (default: admin)")
     parser.add_argument("-n", "--new-password", nargs="?", const="",
                         help="set this new password for the user first; "
                              "give -n without a value to be prompted (keeps it out of shell history)")
-    parser.add_argument("-w", "--workers", type=int, default=10, help="parallel devices (default: 10)")
+    parser.add_argument("-w", "--workers", type=int, help="parallel devices (default: 10)")
     args = parser.parse_args()
 
-    url = args.url or input("Provisioning URL: ").strip()
+    settings = dict(DEFAULTS)
+    try:
+        settings.update(load_config(args.config))
+    except ValueError as e:
+        parser.error(str(e))
+    settings.update({k: v for k, v in vars(args).items() if k in DEFAULTS and v is not None})
+
+    if settings["workers"] < 1:
+        parser.error("--workers must be at least 1")
+
+    url = settings["url"] or input("Provisioning URL: ").strip()
     if not url:
         parser.error("no URL given")
 
-    new_password = args.new_password
+    new_password = settings["new_password"]
     if new_password == "":
         new_password = getpass.getpass("New password: ")
         if new_password != getpass.getpass("Confirm new password: "):
             parser.error("passwords do not match")
     if new_password is not None:
-        if problem := password_problem(new_password, args.username):
+        if problem := password_problem(new_password, settings["username"]):
             parser.error(f"new password {problem}")
 
-    devices = load_devices(args.devices)
+    devices = settings["devices"]
     if not devices:
-        parser.error(f"no devices found in '{args.devices}'")
+        parser.error(f"no devices in '{args.config}' (add: devices = [\"192.168.1.20\"])")
 
     print(f"Provisioning {len(devices)} device(s) with {url}\n")
 
     failed = 0
-    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+    with ThreadPoolExecutor(max_workers=settings["workers"]) as pool:
         results = pool.map(
-            lambda d: provision(d, url, args.username, args.password, new_password), devices)
+            lambda d: provision(d, url, settings["username"], settings["password"], new_password),
+            devices)
         for device, (ok, msg) in zip(devices, results):
             print(f"{'OK  ' if ok else 'FAIL'} {device:<21} {msg}")
             failed += not ok

@@ -1,1 +1,5 @@
 __pycache__/
+
+# Config files hold passwords; only the example is committed
+configs/*
+!configs/example.toml
